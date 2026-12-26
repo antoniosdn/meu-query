@@ -11,7 +11,7 @@ Editor de consultas SQL nativo para Mac, feito para o Protheus. Consulta por doi
 
 - Editor com várias abas e cores para SQL e para as macros do Protheus: `%table:SA1%`, `%xfilial:SA1%` e `%notDel%`
 - Executa a seleção ou o comando onde está o cursor (separe os comandos com `;`)
-- Resultado em grade, com ordenação por coluna, título do dicionário, "carregar mais" e o SQL que foi executado
+- Resultado em grade, com linhas numeradas, ordenação por coluna, título do dicionário, "carregar mais" e o SQL que foi executado
 - Copia linhas para o Excel e exporta CSV
 - Lista de tabelas com busca, campos e índices, e montagem do `SELECT` pronto
 - Consultas salvas e histórico

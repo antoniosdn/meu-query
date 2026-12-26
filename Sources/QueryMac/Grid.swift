@@ -19,15 +19,20 @@ struct ResultGrid: NSViewRepresentable {
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
         var shown: Shown, titles: Bool, order: [Int]
         weak var table: ResultTable?
+        /// Coluna com o número da linha. O identificador não é numérico: por isso ela fica fora da cópia e da ordenação.
+        static let numberID = NSUserInterfaceItemIdentifier("#")
         init(_ g: ResultGrid) { shown = g.shown; titles = g.titles; order = Array(g.shown.rows.indices) }
 
         func numberOfRows(in t: NSTableView) -> Int { order.count }
         func tableView(_ t: NSTableView, objectValueFor c: NSTableColumn?, row: Int) -> Any? {
+            if c?.identifier == Self.numberID { return row < order.count ? String(row + 1) : nil }
             guard let c, let i = Int(c.identifier.rawValue), row < order.count, i < shown.columns.count else { return nil }
             // Uma linha por registro: quebra de linha dentro do texto vira espaço.
             return Format.shown(shown.rows[order[row]][i], shown.columns[i]).replacingOccurrences(of: "\n", with: " ")
         }
         func tableView(_ t: NSTableView, shouldEdit c: NSTableColumn?, row: Int) -> Bool { false }
+        /// A coluna de numeração fica sempre em primeiro. Destino -1 é o início do arraste.
+        func tableView(_ t: NSTableView, shouldReorderColumn from: Int, toColumn to: Int) -> Bool { from != 0 && to != 0 }
         func tableView(_ t: NSTableView, sortDescriptorsDidChange old: [NSSortDescriptor]) { sort(); t.reloadData() }
 
         func sort() {
@@ -41,10 +46,21 @@ struct ResultGrid: NSViewRepresentable {
                 return a < b
             }
         }
+        private func numberColumn() -> NSTableColumn {
+            let c = NSTableColumn(identifier: Self.numberID), cell = NSTextFieldCell()
+            cell.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular); cell.textColor = .secondaryLabelColor; cell.alignment = .right
+            c.dataCell = cell; c.title = "#"; c.headerToolTip = "Número da linha"; c.headerCell.alignment = .right
+            c.resizingMask = []; c.minWidth = 30; c.width = numberWidth
+            return c
+        }
+        private var numberWidth: CGFloat { CGFloat(max(String(shown.rows.count).count, 2)) * 7.4 + 14 }
+        /// "Carregar mais" aumenta a quantidade de dígitos sem recriar as colunas.
+        func fitNumberColumn() { table?.tableColumn(withIdentifier: Self.numberID)?.width = numberWidth }
         func buildColumns() {
             guard let t = table else { return }
             t.sortDescriptors = []
             for c in t.tableColumns { t.removeTableColumn(c) }
+            if !shown.columns.isEmpty { t.addTableColumn(numberColumn()) }
             for (i, col) in shown.columns.enumerated() {
                 let c = NSTableColumn(identifier: .init(String(i))), cell = NSTextFieldCell()
                 cell.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular); cell.lineBreakMode = .byTruncatingTail; cell.usesSingleLineMode = true
@@ -107,6 +123,6 @@ struct ResultGrid: NSViewRepresentable {
         guard new || cols else { return }
         c.shown = shown; c.titles = titles
         if cols { c.buildColumns() }
-        c.sort(); c.table?.reloadData()
+        c.fitNumberColumn(); c.sort(); c.table?.reloadData()
     }
 }
