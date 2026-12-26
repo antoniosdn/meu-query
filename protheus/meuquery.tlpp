@@ -1,0 +1,771 @@
+#include "totvs.ch"
+#include "tlpp-core.th"
+#include "tlpp-rest.th"
+
+#define MQ_VERSAO "1.0.0"
+#define MQ_LIMITE 500
+#define MQ_TETO 5000
+
+namespace custom.meuquery.api
+
+/*/{Protheus.doc} MeuQueryApi
+Rotas REST do Meu Query: consulta SQL e dicionário de dados.
+Uso em ambiente de desenvolvimento. Autenticação: a do REST Server.
+@type class
+@author Antonio
+@since 25/12/2026
+/*/
+Class MeuQueryApi
+
+    Public Method new() as object
+
+    @Post("/api/v1/meuquery/executar")
+    Public Method executar() as logical
+
+    @Post("/api/v1/meuquery/tabelas")
+    Public Method tabelas() as logical
+
+    @Post("/api/v1/meuquery/estrutura")
+    Public Method estrutura() as logical
+
+    @Post("/api/v1/meuquery/versao")
+    Public Method versao() as logical
+
+EndClass
+
+/*/{Protheus.doc} new
+Construtor
+@type method
+@author Antonio
+@since 25/12/2026
+@return object, a própria instância
+/*/
+Method new() as object Class MeuQueryApi
+Return Self
+
+/*/{Protheus.doc} MqCorpo
+Lê o corpo da requisição em UTF-8 e devolve o JSON; em falha, preenche cErro.
+@type function
+@author Antonio
+@since 25/12/2026
+@param oReq, object, objeto oRest da requisição
+@param cErro, character, recebe a mensagem de erro (por referência)
+@return json, corpo da requisição
+/*/
+Static Function MqCorpo(oReq as object, cErro as character) as json
+    Local cInicio := "" as character
+    Local jBody   := JsonObject():New() as json
+    Local xCorpo  := Nil as variant
+    Local xTexto  := Nil as variant
+    Local xFalha  := Nil as variant
+
+    xCorpo := oReq:GetBodyRequest()
+
+    If ValType(xCorpo) == "C" .And. !Empty(xCorpo)
+        xTexto := DecodeUTF8(xCorpo, "cp1252")
+
+        If ValType(xTexto) != "C" .Or. Empty(xTexto)
+            cErro := "O texto tem caractere que o Protheus não aceita (fora do Windows-1252). Troque ou remova o caractere."
+        Else
+            xFalha := jBody:FromJson(xTexto)
+
+            If ValType(xFalha) == "C"
+                cErro := "JSON inválido: " + xFalha
+            Else
+                cInicio := StrTran(StrTran(StrTran(xTexto, Chr(9), ""), Chr(10), ""), Chr(13), "")
+                If !(Left(AllTrim(cInicio), 1) == "{")
+                    cErro := "O corpo da requisição deve ser um objeto JSON."
+                EndIf
+            EndIf
+        EndIf
+    EndIf
+Return jBody
+
+/*/{Protheus.doc} MqResponde
+Grava status e corpo da resposta.
+@type function
+@author Antonio
+@since 25/12/2026
+@param oReq, object, objeto oRest da requisição
+@param nStatus, numeric, status HTTP
+@param jResp, json, corpo da resposta
+@return Nil
+/*/
+Static Function MqResponde(oReq as object, nStatus as numeric, jResp as json)
+    Local cJson  := "" as character
+    Local cFalha := "" as character
+    Local jErro  := Nil as json
+
+    Try
+        cJson := jResp:ToJson()
+    Catch oError
+        cJson  := ""
+        cFalha := oError:Description
+    EndTry
+
+    If Empty(cJson)
+        nStatus := 500
+        jErro   := JsonObject():New()
+        jErro["code"]    := nStatus
+        jErro["message"] := "Não foi possível montar a resposta. Diminua o limite de linhas ou as colunas. " + cFalha
+        cJson := jErro:ToJson()
+        FreeObj(jErro)
+    EndIf
+
+    oReq:SetKeyHeaderResponse("Content-Type", "application/json")
+    oReq:SetStatusCode(nStatus)
+    oReq:SetResponse(cJson)
+Return Nil
+
+/*/{Protheus.doc} MqErro
+Preenche a resposta a partir da exceção e devolve o status.
+@type function
+@author Antonio
+@since 25/12/2026
+@param jResp, json, resposta a preencher
+@param oError, object, exceção capturada
+@param cFase, character, preparar, abrir, ler ou geral
+@param cErroDb, character, TCSqlError guardado após a abertura
+@return numeric, status HTTP
+/*/
+Static Function MqErro(jResp as json, oError as object, cFase as character, cErroDb as character) as numeric
+    Local cBanco  := AllTrim(TCSqlError()) as character
+    Local cMsg    := AllTrim(oError:Description) as character
+    Local nStatus := 500 as numeric
+
+    If cFase == "abrir"
+        nStatus := 400
+        If !Empty(cBanco)
+            cMsg := cBanco
+        EndIf
+    ElseIf cFase == "ler" .And. !Empty(cBanco) .And. !(cBanco == cErroDb)
+        nStatus := 400
+        cMsg    := cBanco
+    EndIf
+
+    jResp["code"]    := nStatus
+    jResp["message"] := cMsg
+    jResp["detail"]  := oError:Description + CRLF + oError:ErrorStack
+Return nStatus
+
+/*/{Protheus.doc} MqNumero
+Devolve o número inteiro recebido ou o padrão, quando ausente, de outro tipo ou abaixo do mínimo.
+@type function
+@author Antonio
+@since 25/12/2026
+@param xValor, variant, valor recebido
+@param nPadrao, numeric, valor padrão
+@param nMinimo, numeric, menor valor aceito
+@return numeric, número inteiro
+/*/
+Static Function MqNumero(xValor as variant, nPadrao as numeric, nMinimo as numeric) as numeric
+    Local nRet := nPadrao as numeric
+
+    If ValType(xValor) == "N"
+        If Int(xValor) >= nMinimo
+            nRet := Int(xValor)
+        EndIf
+    EndIf
+Return nRet
+
+/*/{Protheus.doc} MqTraduz
+Percorre o SQL, retira comentários e ; final, troca as macros fora de aspas e confere a instrução.
+@type function
+@author Antonio
+@since 25/12/2026
+@param cTexto, character, SQL digitado
+@param cErro, character, recebe a mensagem de erro (por referência)
+@return character, SQL traduzido
+/*/
+Static Function MqTraduz(cTexto as character, cErro as character) as character
+    Local cAbre    := "/" + "*" as character
+    Local cFecha   := "*" + "/" as character
+    Local cBrancos := " " + Chr(9) + Chr(10) + Chr(13) as character
+    Local cCar     := "" as character
+    Local cDuo     := "" as character
+    Local cInicio  := "" as character
+    Local cRet     := "" as character
+    Local cTroca   := "" as character
+    Local lFim     := .F. as logical
+    Local nFim     := 0 as numeric
+    Local nPos     := 1 as numeric
+    Local nTam     := Len(cTexto) as numeric
+
+    While nPos <= nTam .And. Empty(cErro)
+        cCar := SubStr(cTexto, nPos, 1)
+        cDuo := SubStr(cTexto, nPos, 2)
+
+        If cDuo == "--"
+            nFim := At(Chr(10), cTexto, nPos)
+            If nFim == 0
+                nFim := nTam + 1
+            EndIf
+            cRet += " "
+            nPos := nFim
+
+        ElseIf cDuo == cAbre
+            nFim := At(cFecha, cTexto, nPos + 2)
+            If nFim == 0
+                cErro := "Comentário aberto e não fechado."
+            Else
+                If SubStr(cTexto, nPos + 2, 1) == "+"
+                    cRet += SubStr(cTexto, nPos, nFim + 2 - nPos)
+                Else
+                    cRet += " "
+                EndIf
+                nPos := nFim + 2
+            EndIf
+
+        ElseIf cCar == ";"
+            lFim := .T.
+            nPos += 1
+
+        ElseIf cCar $ cBrancos
+            cRet += cCar
+            nPos += 1
+
+        ElseIf lFim
+            cErro := "Envie uma instrução por vez: há texto depois do ponto e vírgula."
+
+        ElseIf cCar == "'" .Or. cCar == '"'
+            nFim := At(cCar, cTexto, nPos + 1)
+            If nFim == 0
+                cErro := "Aspas abertas e não fechadas."
+            Else
+                cRet += SubStr(cTexto, nPos, nFim + 1 - nPos)
+                nPos := nFim + 1
+            EndIf
+
+        ElseIf cCar == "%"
+            cTroca := ""
+            nFim   := At("%", cTexto, nPos + 1)
+            If nFim > 0
+                cTroca := MqMacro(SubStr(cTexto, nPos + 1, nFim - nPos - 1), @cErro)
+            EndIf
+            If Empty(cTroca)
+                cRet += cCar
+                nPos += 1
+            Else
+                cRet += cTroca
+                nPos := nFim + 1
+            EndIf
+
+        Else
+            cRet += cCar
+            nPos += 1
+        EndIf
+    EndDo
+
+    cRet := AllTrim(cRet)
+
+    If Empty(cErro)
+        cInicio := MqInicio(cRet)
+        If !(cInicio == "SELECT") .And. !(cInicio == "WITH")
+            cErro := "Esta versão aceita só SELECT e WITH."
+        EndIf
+    EndIf
+Return cRet
+
+/*/{Protheus.doc} MqMacro
+Recebe o texto entre os dois % e devolve o que entra no SQL; devolve vazio quando não é macro.
+@type function
+@author Antonio
+@since 25/12/2026
+@param cMacro, character, texto entre os dois %
+@param cErro, character, recebe a mensagem de erro (por referência)
+@return character, trecho de SQL ou vazio
+/*/
+Static Function MqMacro(cMacro as character, cErro as character) as character
+    Local cNome := Lower(AllTrim(cMacro)) as character
+    Local cRet  := "" as character
+    Local cTab  := "" as character
+
+    If cNome == "notdel"
+        cRet := "D_E_L_E_T_ = ' '"
+
+    ElseIf Left(cNome, 6) == "table:"
+        cTab := Upper(AllTrim(SubStr(cNome, 7)))
+        If Len(cTab) == 3 .And. FWAliasInDic(cTab)
+            cRet := RetSqlName(cTab)
+        Else
+            cErro := "Tabela " + cTab + " não encontrada no dicionário."
+        EndIf
+
+    ElseIf Left(cNome, 8) == "xfilial:"
+        cTab := Upper(AllTrim(SubStr(cNome, 9)))
+        If Len(cTab) == 3 .And. FWAliasInDic(cTab)
+            cRet := "'" + xFilial(cTab) + "'"
+        Else
+            cErro := "Tabela " + cTab + " não encontrada no dicionário."
+        EndIf
+
+    ElseIf Left(cNome, 4) == "exp:"
+        cErro := "A macro %exp:% não funciona aqui. Escreva o valor na consulta."
+    EndIf
+Return cRet
+
+/*/{Protheus.doc} MqInicio
+Devolve a primeira palavra do SQL em maiúsculas, ignorando espaços e parênteses de abertura.
+@type function
+@author Antonio
+@since 25/12/2026
+@param cSql, character, SQL traduzido
+@return character, primeira palavra
+/*/
+Static Function MqInicio(cSql as character) as character
+    Local cPula := " (" + Chr(9) + Chr(10) + Chr(13) as character
+    Local cRet  := "" as character
+    Local nPos  := 1 as numeric
+    Local nTam  := Len(cSql) as numeric
+
+    While nPos <= nTam .And. SubStr(cSql, nPos, 1) $ cPula
+        nPos += 1
+    EndDo
+
+    While nPos <= nTam .And. IsAlpha(SubStr(cSql, nPos, 1))
+        cRet += SubStr(cSql, nPos, 1)
+        nPos += 1
+    EndDo
+Return Upper(cRet)
+
+/*/{Protheus.doc} MqColunas
+Monta a lista de colunas a partir do DbStruct() e guarda em aTipos o tipo final de cada uma.
+@type function
+@author Antonio
+@since 25/12/2026
+@param cAlias, character, alias da consulta aberta
+@param aTipos, array, recebe o tipo de cada coluna
+@return array, lista de colunas
+/*/
+Static Function MqColunas(cAlias as character, aTipos as array) as array
+    Local aRet    := {} as array
+    Local aCampo  := {} as array
+    Local aStruct := (cAlias)->(DbStruct()) as array
+    Local cBase   := "" as character
+    Local cNome   := "" as character
+    Local cTipo   := "" as character
+    Local jCol    := Nil as json
+    Local lSX3    := .F. as logical
+    Local nDec    := 0 as numeric
+    Local nI      := 0 as numeric
+    Local nTam    := 0 as numeric
+    Local xTipo   := Nil as variant
+
+    For nI := 1 To Len(aStruct)
+        cNome := Upper(AllTrim(aStruct[nI][1]))
+        cBase := aStruct[nI][2]
+        cTipo := cBase
+        nTam  := aStruct[nI][3]
+        nDec  := aStruct[nI][4]
+        lSX3  := .F.
+        xTipo := Nil
+
+        If "_" $ cNome
+            xTipo := GetSX3Cache(cNome, "X3_TIPO")
+        EndIf
+
+        If ValType(xTipo) == "C" .And. !Empty(xTipo)
+            If xTipo == cBase
+                lSX3 := .T.
+            ElseIf cBase == "C" .And. xTipo == "D" .And. nTam == 8
+                lSX3 := .T.
+            ElseIf cBase == "C" .And. xTipo == "L" .And. nTam == 1
+                lSX3 := .T.
+            ElseIf cBase == "C" .And. xTipo == "M"
+                lSX3 := .T.
+            EndIf
+        EndIf
+
+        jCol := JsonObject():New()
+        jCol["nome"]   := cNome
+        jCol["titulo"] := cNome
+
+        If lSX3
+            aCampo := FWSX3Util():GetFieldStruct(cNome)
+            cTipo  := aCampo[2]
+            nTam   := aCampo[3]
+            nDec   := aCampo[4]
+            jCol["titulo"] := AllTrim(FwX3Titulo(cNome))
+        EndIf
+
+        jCol["tipo"]     := cTipo
+        jCol["tamanho"]  := nTam
+        jCol["decimais"] := nDec
+
+        aAdd(aTipos, cTipo)
+        aAdd(aRet, jCol)
+    Next nI
+Return aRet
+
+/*/{Protheus.doc} MqLinha
+Devolve os valores do registro atual, na ordem das colunas.
+@type function
+@author Antonio
+@since 25/12/2026
+@param cAlias, character, alias da consulta aberta
+@param aTipos, array, tipo de cada coluna
+@return array, valores do registro
+/*/
+Static Function MqLinha(cAlias as character, aTipos as array) as array
+    Local aRet   := {} as array
+    Local cValor := "" as character
+    Local nI     := 0 as numeric
+    Local xValor := Nil as variant
+
+    For nI := 1 To Len(aTipos)
+        xValor := (cAlias)->(FieldGet(nI))
+        cValor := ValType(xValor)
+
+        If cValor == "D"
+            xValor := DToS(xValor)
+            If Empty(xValor)
+                xValor := ""
+            EndIf
+        ElseIf cValor == "C" .Or. cValor == "M"
+            If aTipos[nI] == "L"
+                xValor := (xValor == "T")
+            Else
+                xValor := RTrim(xValor)
+            EndIf
+        ElseIf cValor != "N" .And. cValor != "L"
+            xValor := ""
+        EndIf
+
+        aAdd(aRet, xValor)
+    Next nI
+Return aRet
+
+/*/{Protheus.doc} executar
+Valida a entrada, traduz e abre a consulta, pula pular linhas, lê até limite, com teto de 5000 linhas, e informa se há mais.
+@type method
+@author Antonio
+@since 25/12/2026
+@return logical, sempre .T.
+/*/
+Method executar() as logical Class MeuQueryApi
+    Local aArea    := GetArea() as array
+    Local aColunas := {} as array
+    Local aLinhas  := {} as array
+    Local aTipos   := {} as array
+    Local cAlias   := GetNextAlias() as character
+    Local cErro    := "" as character
+    Local cErroDb  := "" as character
+    Local cFase    := "preparar" as character
+    Local cSql     := "" as character
+    Local jBody    := Nil as json
+    Local jResp    := JsonObject():New() as json
+    Local nInicio  := 0 as numeric
+    Local nLidas   := 0 as numeric
+    Local nLimite  := MQ_LIMITE as numeric
+    Local nPular   := 0 as numeric
+    Local nSeg     := 0 as numeric
+    Local nStatus  := 200 as numeric
+
+    Try
+        jBody := MqCorpo(oRest, @cErro)
+
+        If Empty(cErro) .And. ValType(jBody["sql"]) != "C"
+            cErro := "Informe a consulta na propriedade sql."
+        EndIf
+
+        If Empty(cErro)
+            cSql := MqTraduz(jBody["sql"], @cErro)
+        EndIf
+
+        If !Empty(cErro)
+            cSql    := ""
+            nStatus := 400
+            jResp["code"]    := nStatus
+            jResp["message"] := cErro
+        Else
+            nLimite := MqNumero(jBody["limite"], MQ_LIMITE, 1)
+            If nLimite > MQ_TETO
+                nLimite := MQ_TETO
+            EndIf
+            nPular  := MqNumero(jBody["pular"], 0, 0)
+            nInicio := Seconds()
+
+            cFase := "abrir"
+            DbUseArea(.T., "TOPCONN", TcGenQry2(,, cSql, {}), cAlias, .T., .T.)
+
+            If Select(cAlias) == 0
+                nStatus := 400
+                jResp["code"]    := nStatus
+                jResp["message"] := "O banco não abriu a consulta. " + AllTrim(TCSqlError())
+            Else
+                cErroDb := AllTrim(TCSqlError())
+                cFase   := "ler"
+
+                aColunas := MqColunas(cAlias, aTipos)
+
+                While nLidas < nPular .And. !(cAlias)->(Eof())
+                    nLidas += 1
+                    (cAlias)->(DbSkip())
+                EndDo
+
+                While Len(aLinhas) < nLimite .And. !(cAlias)->(Eof())
+                    aAdd(aLinhas, MqLinha(cAlias, aTipos))
+                    (cAlias)->(DbSkip())
+                EndDo
+
+                nSeg := Seconds() - nInicio
+                If nSeg < 0
+                    nSeg += 86400   // passou da meia-noite
+                EndIf
+
+                jResp["colunas"] := aColunas
+                jResp["linhas"]  := aLinhas
+                jResp["temMais"] := !(cAlias)->(Eof())
+                jResp["ms"]      := Int(nSeg * 1000)
+            EndIf
+        EndIf
+    Catch oError
+        FreeObj(jResp)
+        jResp   := JsonObject():New()
+        nStatus := MqErro(jResp, oError, cFase, cErroDb)
+    EndTry
+
+    If !Empty(cSql)
+        jResp["sqlExecutado"] := cSql
+    EndIf
+
+    If Select(cAlias) > 0
+        (cAlias)->(DbCloseArea())
+    EndIf
+
+    RestArea(aArea)
+    MqResponde(oRest, nStatus, jResp)
+    FreeObj(jResp)
+
+    If ValType(jBody) == "J"
+        FreeObj(jBody)
+    EndIf
+Return .T.
+
+/*/{Protheus.doc} tabelas
+Percorre a SX2 pela API do framework e devolve as tabelas cujo alias, nome físico ou descrição contém a busca, sem diferenciar acento e caixa.
+@type method
+@author Antonio
+@since 25/12/2026
+@return logical, sempre .T.
+/*/
+Method tabelas() as logical Class MeuQueryApi
+    Local aArea     := GetArea() as array
+    Local aTabelas  := {} as array
+    Local cAliasSX2 := GetNextAlias() as character
+    Local cBusca    := "" as character
+    Local cChave    := "" as character
+    Local cErro     := "" as character
+    Local cFisico   := "" as character
+    Local cNome     := "" as character
+    Local jBody     := Nil as json
+    Local jItem     := Nil as json
+    Local jResp     := JsonObject():New() as json
+    Local lAchou    := .F. as logical
+    Local lMais     := .F. as logical
+    Local nStatus   := 200 as numeric
+
+    Try
+        jBody := MqCorpo(oRest, @cErro)
+
+        If !Empty(cErro)
+            nStatus := 400
+            jResp["code"]    := nStatus
+            jResp["message"] := cErro
+        Else
+            If ValType(jBody["busca"]) == "C"
+                cBusca := Upper(FwNoAccent(AllTrim(jBody["busca"])))
+            EndIf
+
+            If MPDicInDB()
+                DbUseArea(.T., "TOPCONN", TcGenQry2(,, "SELECT X2_CHAVE, X2_ARQUIVO, X2_NOME FROM " + ;
+                    MPSysSqlName("SX2") + " WHERE D_E_L_E_T_ = ' ' ORDER BY X2_CHAVE", {}), cAliasSX2, .T., .T.)
+            Else
+                OpenSxs(,,,, cEmpAnt, cAliasSX2, "SX2", , .F.)
+            EndIf
+
+            If Select(cAliasSX2) == 0
+                nStatus := 500
+                jResp["code"]    := nStatus
+                jResp["message"] := "Não foi possível abrir o cadastro de tabelas."
+            Else
+                (cAliasSX2)->(DbGoTop())
+
+                While !lMais .And. !(cAliasSX2)->(Eof())
+                    cChave  := AllTrim((cAliasSX2)->X2_CHAVE)
+                    cFisico := AllTrim((cAliasSX2)->X2_ARQUIVO)
+                    cNome   := AllTrim((cAliasSX2)->X2_NOME)
+                    lAchou  := .T.
+
+                    If !Empty(cBusca)
+                        lAchou := cBusca $ Upper(FwNoAccent(cChave + "|" + cFisico + "|" + cNome))
+                    EndIf
+
+                    If lAchou
+                        If Len(aTabelas) < MQ_LIMITE
+                            jItem := JsonObject():New()
+                            jItem["alias"]     := cChave
+                            jItem["nome"]      := cFisico
+                            jItem["descricao"] := cNome
+                            aAdd(aTabelas, jItem)
+                        Else
+                            lMais := .T.
+                        EndIf
+                    EndIf
+
+                    (cAliasSX2)->(DbSkip())
+                EndDo
+
+                jResp["tabelas"] := aTabelas
+                jResp["temMais"] := lMais
+            EndIf
+        EndIf
+    Catch oError
+        FreeObj(jResp)
+        jResp   := JsonObject():New()
+        nStatus := MqErro(jResp, oError, "geral", "")
+    EndTry
+
+    If Select(cAliasSX2) > 0
+        (cAliasSX2)->(DbCloseArea())
+    EndIf
+
+    RestArea(aArea)
+    MqResponde(oRest, nStatus, jResp)
+    FreeObj(jResp)
+
+    If ValType(jBody) == "J"
+        FreeObj(jBody)
+    EndIf
+Return .T.
+
+/*/{Protheus.doc} estrutura
+Devolve campos (SX3) e índices (SIX) do alias.
+@type method
+@author Antonio
+@since 25/12/2026
+@return logical, sempre .T.
+/*/
+Method estrutura() as logical Class MeuQueryApi
+    Local aArea    := GetArea() as array
+    Local aCampos  := {} as array
+    Local aIndices := {} as array
+    Local aLista   := {} as array
+    Local aStruct  := {} as array
+    Local cChave   := "" as character
+    Local cErro    := "" as character
+    Local cOrdem   := "" as character
+    Local cTab     := "" as character
+    Local jBody    := Nil as json
+    Local jItem    := Nil as json
+    Local jResp    := JsonObject():New() as json
+    Local nI       := 0 as numeric
+    Local nJ       := 0 as numeric
+    Local nStatus  := 200 as numeric
+
+    Try
+        jBody := MqCorpo(oRest, @cErro)
+
+        If Empty(cErro)
+            If ValType(jBody["alias"]) == "C"
+                cTab := Upper(AllTrim(jBody["alias"]))
+            EndIf
+            If Empty(cTab)
+                cErro := "Informe a tabela na propriedade alias."
+            EndIf
+        EndIf
+
+        If !Empty(cErro)
+            nStatus := 400
+            jResp["code"]    := nStatus
+            jResp["message"] := cErro
+        ElseIf Len(cTab) != 3 .Or. !FWAliasInDic(cTab)
+            nStatus := 404
+            jResp["code"]    := nStatus
+            jResp["message"] := "Tabela " + cTab + " não encontrada no dicionário."
+        Else
+            aLista := FWSX3Util():GetAllFields(cTab, .T.)
+
+            For nI := 1 To Len(aLista)
+                aStruct := FWSX3Util():GetFieldStruct(aLista[nI])
+                jItem   := JsonObject():New()
+                jItem["nome"]      := AllTrim(aLista[nI])
+                jItem["titulo"]    := AllTrim(FwX3Titulo(aLista[nI]))
+                jItem["descricao"] := AllTrim(FWSX3Util():GetDescription(aLista[nI]))
+                jItem["tipo"]      := aStruct[2]
+                jItem["tamanho"]   := aStruct[3]
+                jItem["decimais"]  := aStruct[4]
+                jItem["virtual"]   := (GetSX3Cache(aLista[nI], "X3_CONTEXT") == "V")
+                aAdd(aCampos, jItem)
+            Next nI
+
+            aLista := FWSIXUtil():GetAliasIndexes(cTab)
+
+            For nI := 1 To Len(aLista)
+                cChave := ""
+                For nJ := 1 To Len(aLista[nI])
+                    If nJ > 1
+                        cChave += "+"
+                    EndIf
+                    cChave += AllTrim(aLista[nI][nJ])
+                Next nJ
+
+                If nI <= 9
+                    cOrdem := cValToChar(nI)
+                Else
+                    cOrdem := Chr(55 + nI)
+                EndIf
+
+                jItem := JsonObject():New()
+                jItem["ordem"]     := cOrdem
+                jItem["chave"]     := cChave
+                jItem["descricao"] := AllTrim(FWSIXUtil():GetIdxDescription(cTab, cOrdem, .F.))
+                aAdd(aIndices, jItem)
+            Next nI
+
+            jResp["alias"]     := cTab
+            jResp["nome"]      := AllTrim(RetSqlName(cTab))
+            jResp["descricao"] := AllTrim(FWX2Nome(cTab))
+            jResp["campos"]    := aCampos
+            jResp["indices"]   := aIndices
+        EndIf
+    Catch oError
+        FreeObj(jResp)
+        jResp   := JsonObject():New()
+        nStatus := MqErro(jResp, oError, "geral", "")
+    EndTry
+
+    RestArea(aArea)
+    MqResponde(oRest, nStatus, jResp)
+    FreeObj(jResp)
+
+    If ValType(jBody) == "J"
+        FreeObj(jBody)
+    EndIf
+Return .T.
+
+/*/{Protheus.doc} versao
+Informa a versão do fonte, o banco e a empresa e filial resolvidas pelo tenantId.
+@type method
+@author Antonio
+@since 25/12/2026
+@return logical, sempre .T.
+/*/
+Method versao() as logical Class MeuQueryApi
+    Local jResp   := JsonObject():New() as json
+    Local nStatus := 200 as numeric
+
+    Try
+        jResp["versao"]  := MQ_VERSAO
+        jResp["banco"]   := AllTrim(TcGetDb())
+        jResp["empresa"] := cEmpAnt
+        jResp["filial"]  := cFilAnt
+    Catch oError
+        FreeObj(jResp)
+        jResp   := JsonObject():New()
+        nStatus := MqErro(jResp, oError, "geral", "")
+    EndTry
+
+    MqResponde(oRest, nStatus, jResp)
+    FreeObj(jResp)
+Return .T.
